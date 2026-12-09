@@ -1,0 +1,20 @@
+# Produced by:  python benchmark.py --preset local --speculator-model gpt-4o --n 50   (output file renamed)
+# (generator/reader CoRAG-Llama3.1-8B on vLLM, speculator gpt-4o, web search, overlap verifier)
+# Reprint with: python benchmark.py --summarize results/corag_gpt4o_web_n50.jsonl
+
+questions: 50 ok, 0 failed   (results: results/corag_gpt4o_web_n50.jsonl)
+sequential wall-clock per question: mean 25.67s, median 24.59s
+SpecHop wall-clock per question: mean 21.40s, median 19.29s
+relative latency, mean (total SpecHop / total sequential): 0.833  (95% CI 0.723-0.965)
+relative latency, median over questions (SpecHop / sequential): 0.725
+same sub-questions in both runs: 37/50, relative latency on those (mean / median): 0.891 / 0.767
+relative latency by which mode ran first (mean / median): sequential first 0.806 / 0.724 (n=25), spechop first 0.868 / 0.909 (n=25)
+relative latency by source (mean / median): 2wikimultihopqa-dev 0.785 / 0.660 (n=22), musique-ans-dev 0.881 / 0.803 (n=28)
+speculation acceptance rate: 99/167 = 0.593
+mean peak parallel tool calls (SpecHop): 3.38
+sequential: hops/question 3.28 (10% with no information found), search failures 1
+  completed calls/question: final 1.00, observe 3.28, subquery 4.24
+SpecHop: hops/question 3.40 (12% with no information found), search failures 2
+  completed calls/question: final 1.00, observe 3.96, speculate 4.78, subquery 7.04   cancelled calls/question: observe 1.12, speculate 0.12, subquery 0.10
+sequential EM 0.380  F1 0.454
+SpecHop EM 0.380  F1 0.454

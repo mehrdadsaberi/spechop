@@ -1,0 +1,210 @@
+"""The multi-hop search agent that SpecHop accelerates.
+
+The agent has four calls:
+  next_subquery(question, history) -> str | None   generator M (None = done)
+  observe(subquery)                -> str          target tool T: search + reader LLM (slow)
+  speculate(subquery)              -> str          speculator S: closed-book guess of observe() (fast)
+  final_answer(question, history)  -> str          generator M
+
+`history` is a list of (subquery, answer) pairs. The agent is identical for sequential and
+SpecHop execution; SpecHop only changes *when* the calls run.
+"""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from .llm import LLM
+from .search import Document
+
+History = list[tuple[str, str]]  # (sub-question, answer) pairs, oldest first
+NO_INFO = "No relevant information found"
+
+# ── "chat" profile: any instruction-following model (GPT, Llama/Qwen-Instruct, ...) ──
+
+def _chat_subquery_prompt(question: str, history: History) -> str:
+    """Ask for the next sub-question, or DONE when the answers so far suffice."""
+    past = "\n".join(f"{i}. Q: {q}\n   A: {a}" for i, (q, a) in enumerate(history, 1)) or "None yet."
+    return f"""You answer a complex question by searching for one simple fact at a time.
+
+## Main question
+{question}
+
+## Sub-questions answered so far
+{past}
+
+If the answers so far are enough to answer the main question, reply with exactly: DONE
+Otherwise reply with only the next sub-question to search for. It must be one simple factual question, self-contained (use full names, not pronouns), and different from the previous sub-questions. If a search found no information, rephrase it at most once; if it fails again, reply DONE."""
+
+
+def _chat_reader_prompt(subquery: str, docs: list[Document]) -> str:
+    """Turn retrieved documents into a short answer to one sub-question."""
+    context = "\n\n".join(f"Title: {d.title}\n{d.text}" for d in docs) or "(no documents)"
+    return f"""Answer the question using only the documents below.
+
+## Documents
+{context}
+
+## Question
+{subquery}
+
+Reply with a short answer only (a name, date, number or short phrase), no explanation. If the documents do not contain the answer, reply exactly: {NO_INFO}"""
+
+
+def _chat_final_prompt(question: str, history: History) -> str:
+    """Answer the main question from the sub-question answers."""
+    past = "\n".join(f"{i}. Q: {q}\n   A: {a}" for i, (q, a) in enumerate(history, 1)) or "None."
+    return f"""Answer the main question using the sub-question answers below (they may contain errors).
+
+## Sub-questions and answers
+{past}
+
+## Main question
+{question}
+
+Reply with the short answer only, no explanation."""
+
+
+# ── "corag" profile: the exact prompts CoRAG-Llama3.1-8B was fine-tuned on (Wang et al., 2025) ──
+
+_CORAG_TASK = "answer multi-hop questions"
+
+
+def _corag_past(history: History) -> str:
+    """CoRAG's format for previous steps ("Intermediate query i: ... / Intermediate answer i: ...")."""
+    return "\n".join(f"Intermediate query {i}: {q}\nIntermediate answer {i}: {a}"
+                     for i, (q, a) in enumerate(history, 1)) or "Nothing yet"
+
+
+def _corag_subquery_prompt(question: str, history: History) -> str:
+    """CoRAG's sub-question prompt (it has no "done" option; see Agent.next_subquery)."""
+    return f"""You are using a search engine to answer the main query by iteratively searching the web. Given the following intermediate queries and answers, generate a new simple follow-up question that can help answer the main query. You may rephrase or decompose the main query when previous answers are not helpful. Ask simple follow-up questions only as the search engine may not understand complex questions.
+
+## Previous intermediate queries and answers
+{_corag_past(history)}
+
+## Task description
+{_CORAG_TASK}
+
+## Main query to answer
+{question}
+
+Respond with a simple follow-up question that will help answer the main query, do not explain yourself or output anything else."""
+
+
+def _corag_reader_prompt(subquery: str, docs: list[Document]) -> str:
+    """CoRAG's prompt for answering a sub-question from retrieved documents."""
+    context = "\n\n".join(f"{d.title}\n{d.text}" for d in docs)
+    return f"""Given the following documents, generate an appropriate answer for the query. DO NOT hallucinate any information, only use the provided documents to generate the answer. Respond "{NO_INFO}" if the documents do not contain useful information.
+
+## Documents
+{context}
+
+## Query
+{subquery}
+
+Respond with a concise answer only, do not explain yourself or output anything else."""
+
+
+def _corag_final_prompt(question: str, history: History) -> str:
+    """CoRAG's final-answer prompt (the empty Documents section is part of the original format)."""
+    return f"""Given the following intermediate queries and answers, generate a final answer for the main query by combining relevant information. Note that intermediate answers are generated by an LLM and may not always be accurate.
+
+## Documents
+
+
+## Intermediate queries and answers
+{_corag_past(history)}
+
+## Task description
+{_CORAG_TASK}
+
+## Main query
+{question}
+
+Respond with an appropriate answer only, do not explain yourself or output anything else."""
+
+
+# profile name -> (sub-question prompt, reader prompt, final-answer prompt)
+PROFILES = {
+    "chat": (_chat_subquery_prompt, _chat_reader_prompt, _chat_final_prompt),
+    "corag": (_corag_subquery_prompt, _corag_reader_prompt, _corag_final_prompt),
+}
+
+# ── speculator: closed-book short answer, same style as the reader ──
+
+_SPEC_SYSTEM = """You are a fast assistant. Answer the question from memory with only the short answer (a name, date, number or short phrase), no explanation.
+
+<question>What is the name of the performer of the song Velvet Goldmine?</question>
+<answer>T. Rex</answer>
+
+<question>Where is Babu Nanthankode from?</question>
+<answer>Thiruvananthapuram, India</answer>
+
+<question>What is the birthdate of Hans Olsen (Cyclist)?</question>
+<answer>1 January 1885</answer>
+
+<question>Is Reservoir High School located in Victoria?</question>
+<answer>Yes</answer>"""
+
+
+def normalize_subquery(text: str) -> str:
+    """Lowercase and collapse whitespace, to detect repeated sub-questions."""
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def _clean_subquery(text: str) -> str:
+    """Keep the first line of the generator's reply and strip labels like "Intermediate query 2:"."""
+    line = (text.strip().splitlines() or [""])[0].strip()
+    line = re.sub(r"^(Intermediate query \d+:|Sub-question:|Q:|\d+\.)\s*", "", line, flags=re.I)
+    return line.strip().strip('"').strip()
+
+
+class Agent:
+    """A multi-hop retrieval agent built from a generator, a speculator, a search tool and a reader.
+
+    generator   writes sub-questions and the final answer (model M)
+    speculator  guesses each sub-question's answer without searching (model S); should be fast
+    search      any object with `async def search(query) -> list[Document]`
+    reader      turns search results into a short answer (default: the generator)
+    profile     prompt format: "chat" (any instruction-following model) or "corag"
+    """
+
+    def __init__(self, generator: LLM, speculator: LLM, search, *, reader: Optional[LLM] = None,
+                 profile: str = "chat"):
+        if profile not in PROFILES:
+            raise ValueError(f"unknown profile {profile!r}; choose from {sorted(PROFILES)}")
+        self.generator, self.speculator, self.search = generator, speculator, search
+        self.reader = reader or generator
+        self.profile = profile
+        self._subquery_prompt, self._reader_prompt, self._final_prompt = PROFILES[profile]
+
+    async def next_subquery(self, question: str, history: History) -> Optional[str]:
+        """Next sub-question, or None when the agent is done (says DONE or repeats itself)."""
+        out = await self.generator.chat(
+            [{"role": "user", "content": self._subquery_prompt(question, history)}], max_tokens=64)
+        sq = _clean_subquery(out)
+        if not sq or sq.rstrip(".").upper() == "DONE":
+            return None
+        if normalize_subquery(sq) in {normalize_subquery(q) for q, _ in history}:
+            return None  # a repeated sub-question adds no information: treat it as done
+        return sq
+
+    async def observe(self, subquery: str) -> str:
+        """The target tool T: search, then read the documents into a short answer."""
+        docs = await self.search.search(subquery)
+        out = await self.reader.chat(
+            [{"role": "user", "content": self._reader_prompt(subquery, docs)}], max_tokens=64)
+        return out or NO_INFO
+
+    async def speculate(self, subquery: str) -> str:
+        """The speculator S: a closed-book guess of what observe() will return."""
+        out = await self.speculator.chat(
+            [{"role": "system", "content": _SPEC_SYSTEM},
+             {"role": "user", "content": f"<question>{subquery}</question>"}], max_tokens=32)
+        return re.sub(r"</?answer>", "", out).strip()  # some models echo the few-shot tags
+
+    async def final_answer(self, question: str, history: History) -> str:
+        """Answer the main question from the (verified) sub-question answers."""
+        return await self.generator.chat(
+            [{"role": "user", "content": self._final_prompt(question, history)}], max_tokens=64)
